@@ -229,6 +229,7 @@ const FETCHED_OBJECTS_LOOSE_LIMIT = 6_700;
 const STATUS_UPSTREAM_REFRESH_FAILURE_BASE_COOLDOWN = Duration.seconds(30);
 const STATUS_UPSTREAM_REFRESH_FAILURE_MAX_COOLDOWN = Duration.minutes(15);
 const STATUS_UPSTREAM_REFRESH_CACHE_CAPACITY = 2_048;
+const STALE_INDEX_COPY_MAX_AGE_MS = Duration.toMillis(Duration.hours(1));
 const REPOSITORY_PATHS_CACHE_CAPACITY = 2_048;
 const REPOSITORY_PATHS_CACHE_TTL = Duration.minutes(10);
 const REPOSITORY_PATHS_REFRESH_COALESCE_TTL = Duration.seconds(5);
@@ -4903,6 +4904,42 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
   };
 
+  // Killed, Git leaves its lock on the copy behind.
+  const removeIndexCopy = (copyPath: string) =>
+    Effect.forEach(
+      [copyPath, `${copyPath}.lock`],
+      (file) => fileSystem.remove(file, { force: true }).pipe(Effect.ignore),
+      { discard: true },
+    );
+
+  const staleIndexCopiesRemovedAt = new Map<string, number>();
+  const removeStaleIndexCopies = Effect.fn("GitVcsDriver.statusDetails.removeStaleIndexCopies")(
+    function* (indexPath: string) {
+      const now = yield* Clock.currentTimeMillis;
+      const removedAt = staleIndexCopiesRemovedAt.get(indexPath);
+      if (removedAt !== undefined && now - removedAt < STALE_INDEX_COPY_MAX_AGE_MS) return;
+      if (staleIndexCopiesRemovedAt.size >= STATUS_UPSTREAM_REFRESH_CACHE_CAPACITY) {
+        staleIndexCopiesRemovedAt.clear();
+      }
+      staleIndexCopiesRemovedAt.set(indexPath, now);
+      const directory = path.dirname(indexPath);
+      const names = yield* fileSystem.readDirectory(directory);
+      for (const name of names) {
+        if (!name.startsWith(`${path.basename(indexPath)}.t3-refresh`)) continue;
+        const file = path.join(directory, name);
+        yield* Effect.tryPromise({
+          try: async () => {
+            // A copy in use has its index's mtime, so only ctime tells its age.
+            const { ctimeMs } = await NodeFS.promises.stat(file);
+            if (now - ctimeMs > STALE_INDEX_COPY_MAX_AGE_MS) await NodeFS.promises.rm(file);
+          },
+          catch: () => false,
+        }).pipe(Effect.ignore);
+      }
+    },
+    (effect) => Effect.ignore(effect),
+  );
+
   // Refresh a private copy so status reads can save stale stat data without holding index.lock
   // while Git re-hashes files. Hard links and byte-identical swaps can both wake the index watcher.
   let indexRefreshCopies = 0;
@@ -4923,6 +4960,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         catch: () => false,
       }).pipe(Effect.orElseSucceed(() => false)));
     if (skipped) return true;
+    yield* removeStaleIndexCopies(indexPath);
 
     const saveFailed = (cause: unknown) =>
       new GitCommandError({
@@ -5029,7 +5067,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             ),
           );
         }),
-      ({ copyPath }) => fileSystem.remove(copyPath, { force: true }).pipe(Effect.ignore),
+      ({ copyPath }) => removeIndexCopy(copyPath),
     ).pipe(Effect.ignore({ log: "Debug" }));
     return false;
   });
@@ -10622,7 +10660,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ),
       );
     }).pipe(
-      Effect.ensuring(fileSystem.remove(copyPath).pipe(Effect.ignore)),
+      Effect.ensuring(removeIndexCopy(copyPath)),
       Effect.ignore({ log: "Debug" }),
       FiberMap.run(indexRefreshes, path.resolve(worktreePath)),
     );

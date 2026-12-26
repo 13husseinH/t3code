@@ -6724,6 +6724,42 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    // regression: #66740
+    it.effect("leaves no files behind when an index refresh is killed", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const gitDir = NodePath.join(cwd, ".git");
+        const refreshFiles = () =>
+          NodeFS.readdirSync(gitDir)
+            .filter((name) => name.includes("t3-refresh"))
+            .sort();
+        yield* writeTextFile(cwd, ".git/info/attributes", "README.md filter=killed\n");
+        yield* git(cwd, [
+          "config",
+          "filter.killed.clean",
+          `case "$GIT_INDEX_FILE" in *t3-refresh*) kill -9 $PPID;; esac; cat`,
+        ]);
+        NodeFS.utimesSync(NodePath.join(cwd, "README.md"), 1_000_000_000, 1_000_000_000);
+        // Files of another server: left by a crash, or in use. A copy in use has its index's mtime.
+        const others = ["index.t3-refresh-1-1", "index.t3-refresh-1-1.lock"];
+        for (const name of others) {
+          yield* writeTextFile(cwd, `.git/${name}`, "");
+          NodeFS.utimesSync(NodePath.join(gitDir, name), 1_000_000_000, 1_000_000_000);
+        }
+        yield* TestClock.setTime(
+          Math.ceil(NodeFS.statSync(NodePath.join(gitDir, "index")).ctimeMs),
+        );
+
+        yield* driver.statusDetailsLocal(cwd);
+        assert.deepStrictEqual(refreshFiles(), others);
+        yield* TestClock.adjust("2 hours");
+        yield* driver.statusDetailsLocal(cwd);
+        assert.deepStrictEqual(refreshFiles(), []);
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+
     it.effect("reads status and the numstat from the refreshed index", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
